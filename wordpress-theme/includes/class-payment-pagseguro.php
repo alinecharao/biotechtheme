@@ -101,63 +101,116 @@ class Cursos_Payment_PagSeguro {
      */
     public function test_connection() {
         if (empty($this->token)) {
-            return array(
-                'success' => false,
-                'message' => 'Token não configurado',
-                'code' => 'no_token'
-            );
+            return array('success' => false, 'message' => 'Token não configurado.', 'code' => 'no_token');
         }
-        
         if (empty($this->email)) {
+            return array('success' => false, 'message' => 'E-mail não configurado.', 'code' => 'no_email');
+        }
+
+        // Diagnóstico somente de leitura: não cria nem renova chaves e não usa cache.
+        // Mantém a rotina de pagamento e a obtenção de chave no checkout intactas.
+        $environment = $this->ambiente === 'producao' ? 'Produção' : 'Sandbox';
+        $response = wp_remote_get($this->base_url . '/public-keys/card', array(
+            'headers' => array(
+                'Authorization' => 'Bearer ' . $this->token,
+                'Accept' => 'application/json',
+            ),
+            'timeout' => 30,
+            'redirection' => 0,
+            'sslverify' => true,
+        ));
+
+        if (is_wp_error($response)) {
+            // Não reproduzir mensagens brutas que possam conter credenciais.
             return array(
                 'success' => false,
-                'message' => 'E-mail não configurado',
-                'code' => 'no_email'
+                'message' => 'Falha de comunicação com o PagBank (' . $environment . '). Verifique DNS, SSL, firewall e conexão HTTPS do servidor.',
+                'code' => 'transport_error',
             );
         }
-        
-        // Testar via endpoint /public-keys que aceita o Token de Integração
-        // (GET /orders exige OAuth Connect e retorna "Invalid credential" mesmo com token válido)
-        $result = $this->request('/public-keys', 'POST', array('type' => 'card'));
-        
-        if ($result['success']) {
+
+        $http = (int) wp_remote_retrieve_response_code($response);
+        $data = json_decode(wp_remote_retrieve_body($response), true);
+        $context = ' (HTTP ' . $http . ' — ' . $environment . ')';
+
+        if ($http >= 200 && $http < 300 && is_array($data)
+            && isset($data['public_key']) && is_string($data['public_key'])
+            && trim($data['public_key']) !== '') {
             return array(
                 'success' => true,
-                'message' => 'Conexão estabelecida com sucesso!',
+                'message' => 'Conexão estabelecida com sucesso! Chave pública de cartão localizada' . $context . '.',
                 'ambiente' => $this->ambiente,
-                'code' => 'connected'
+                'http_code' => $http,
+                'code' => 'connected',
             );
         }
-        
-        // Analisar o erro
-        $error = $result['error'] ?? '';
-        $error_lower = strtolower($error);
-        
-        // Erro de autenticação pode indicar ambiente incorreto
-        if (strpos($error_lower, 'unauthorized') !== false || 
-            strpos($error_lower, '401') !== false ||
-            strpos($error_lower, 'forbidden') !== false ||
-            strpos($error_lower, '403') !== false) {
-            
-            $ambiente_sugerido = $this->ambiente === 'producao' ? 'sandbox' : 'producao';
-            
-            return array(
-                'success' => false,
-                'message' => 'Credenciais inválidas ou ambiente incorreto.',
-                'ambiente_atual' => $this->ambiente,
-                'ambiente_sugerido' => $ambiente_sugerido,
-                'code' => 'auth_error',
-                'fix_suggestion' => 'Verifique se o Token corresponde ao ambiente selecionado. Tokens de Sandbox não funcionam em Produção e vice-versa.'
-            );
+
+        // Usar somente códigos de erro conhecidos; nunca expor o corpo bruto,
+        // chaves, tokens ou mensagens externas na interface administrativa.
+        $known = array(
+            'allowlist_access_required' => 'A conta precisa de liberação de acesso (allowlist) pelo PagBank.',
+            'invalid_credential' => 'Credencial inválida. Confira o token e o ambiente.',
+            'invalid_token' => 'Token inválido. Confira o token e o ambiente.',
+            'unauthorized_client' => 'A conta ou aplicação não está autorizada para este serviço.',
+        );
+        $reason = '';
+        if (is_array($data)) {
+            $errors = isset($data['error_messages']) && is_array($data['error_messages'])
+                ? $data['error_messages'] : array();
+            $errors[] = $data;
+            foreach ($errors as $error) {
+                if (!is_array($error)) continue;
+                $key = $error['error'] ?? $error['code'] ?? '';
+                if (is_string($key) && isset($known[$key])) {
+                    $reason = $known[$key];
+                    break;
+                }
+            }
         }
-        
+
+        if ($reason === '') {
+            switch ($http) {
+                case 400:
+                    $reason = 'Solicitação recusada. Verifique a credencial e se a conta possui chave pública de cartão.';
+                    break;
+                case 401:
+                    $reason = 'Autenticação recusada. Confira o token e se corresponde ao ambiente selecionado.';
+                    break;
+                case 403:
+                    $reason = 'Acesso negado. Confira o token, as permissões da conta e a liberação do serviço no PagBank.';
+                    break;
+                case 404:
+                    $reason = 'Chave pública de cartão ou recurso não encontrado. Verifique a configuração da conta no PagBank.';
+                    break;
+                case 405:
+                case 406:
+                case 415:
+                    $reason = 'O PagBank recusou o método ou formato da consulta.';
+                    break;
+                case 429:
+                    $reason = 'Limite de requisições do PagBank atingido. Tente novamente mais tarde.';
+                    break;
+                default:
+                    if ($http >= 500) {
+                        $reason = 'Falha ou indisponibilidade do serviço PagBank.';
+                    } elseif ($http >= 200 && $http < 300) {
+                        $reason = 'A API respondeu, mas não retornou uma chave pública de cartão válida.';
+                    } elseif ($http >= 300 && $http < 400) {
+                        $reason = 'Redirecionamento inesperado do serviço PagBank.';
+                    } else {
+                        $reason = 'Resposta inesperada do PagBank.';
+                    }
+            }
+        }
+
         return array(
             'success' => false,
-            'message' => 'Erro ao conectar: ' . $error,
-            'code' => 'connection_error'
+            'message' => $reason . $context,
+            'http_code' => $http,
+            'code' => in_array($http, array(401, 403), true) ? 'auth_error' : 'connection_error',
         );
     }
-    
+
     /**
      * Fazer requisição à API do PagSeguro
      */
